@@ -73,6 +73,20 @@ struct VC4Base {
     ULONG                   vc4_VC7SpritePtr1Idx;
     UWORD                   vc4_VC7DstX;
     UWORD                   vc4_VC7DstY;
+    ULONG                   vc4_VC7MemBase;     /* start of the video memory: screen below the split line */
+    ULONG                   vc4_VC7Head;        /* display list the HVS shall use */
+    WORD                    vc4_VC7YSplit;      /* line given by rtg.library, 0 = no split */
+    WORD                    vc4_VC7SpriteLine;  /* line that belongs to vc4_MouseY */
+    UWORD                   vc4_VC7SplitMax;    /* a split is possible above this line only, 0 = not in this mode */
+    UWORD                   vc4_VC7SplitPitch;  /* bytes per row of the screen below the line */
+    ULONG                   vc4_VC7PrevHead;    /* display list before vc4_VC7Head */
+    ULONG                   vc4_VC7DlistWords;  /* size of the display list memory */
+
+    /*
+        rtg.library called SetSplitPosition() at least once, so its struct BoardInfo has the field YSplit. rtg.library 40.39
+        allocates only 1624 bytes, YSplit is at 1636: never read it before.
+    */
+    UBYTE                   vc4_HasYSplit;
 
     struct Size             vc4_DispSize;
 
@@ -147,6 +161,14 @@ struct VC4Base {
     ULONG                   vc4_RetireTime[8];
     UBYTE                   vc4_RetireFrame[8];
     UBYTE                   vc4_RetireCount;
+
+    /* Split screen, VC4 and VC6 (split.h) */
+    UBYTE                   vc4_SplitFull;          /* no line buffer memory for a split: the front screen is shown in full */
+    WORD                    vc4_SplitLine;          /* line given by rtg.library, 0 = no split */
+    WORD                    vc4_SplitSpriteLine;    /* line which belongs to vc4_MouseY */
+    ULONG                   vc4_SplitShown;         /* line and lower pitch the active display list was built for */
+    ULONG                   vc4_SplitPitch;
+    ULONG                   vc4_SplitStride;        /* words from the upper plane to the lower one in the active list, 0 = one plane */
 };
 
 void bug(const char * restrict format, ...);

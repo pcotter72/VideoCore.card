@@ -47,6 +47,7 @@ void VC6_SetDAC(struct BoardInfo *bi asm("a0"), RGBFTYPE format asm("d7"));
 void VC6_SetGC(struct BoardInfo *bi asm("a0"), struct ModeInfo *mode_info asm("a1"), BOOL border asm("d0"));
 UWORD VC6_SetSwitch (__REGA0(struct BoardInfo *b), __REGD0(UWORD enabled));
 void VC6_SetPanning (__REGA0(struct BoardInfo *b), __REGA1(UBYTE *addr), __REGD0(UWORD width), __REGD1(WORD x_offset), __REGD2(WORD y_offset), __REGD7(RGBFTYPE format));
+void VC6_SetSplitPosition (__REGA0(struct BoardInfo *b), __REGD0(SHORT line));
 void VC6_SetColorArray (__REGA0(struct BoardInfo *b), __REGD0(UWORD start), __REGD1(UWORD num));
 UWORD VC6_CalculateBytesPerRow (__REGA0(struct BoardInfo *b), __REGD0(UWORD width), __REGD7(RGBFTYPE format));
 APTR VC6_CalculateMemory (__REGA0(struct BoardInfo *b), __REGA1(unsigned long addr), __REGD7(RGBFTYPE format));

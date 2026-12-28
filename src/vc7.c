@@ -84,6 +84,38 @@ volatile ULONG *VC7_GetStatAddr(struct VC4Base *VC4Base)
     return (volatile ULONG *)((ULONG)VC4Base->vc4_HVS + off);
 }
 
+/*
+ * A list for a split screen which the HVS neither shows now nor can take at the next frame start.
+ * The HVS takes a new list head only when a frame starts and tells in DISPX_DL which list it is using.
+ * The list before the last one is left out too, in case DISPX_DL changes a little later than the picture.
+ */
+static ULONG vc7_free_list(struct VC4Base *VC4Base)
+{
+    ULONG off = VC4Base->vc4_VC7IsD0 ? VC7_HVS_D0_CH0_DL : VC7_HVS_C0_CH0_DL;
+    ULONG active = vc7_rd32((ULONG)VC4Base->vc4_HVS + off) & VC7_HVS_DL_LACT_MASK;
+    ULONG list = VC7_DLIST_SPLIT_HEAD;
+
+    while ((active >= list && active < list + VC7_DLIST_SPLIT_SIZE) ||
+           list == VC4Base->vc4_VC7Head || list == VC4Base->vc4_VC7PrevHead)
+        list += VC7_DLIST_SPLIT_SIZE;
+
+    return list;
+}
+
+/* The line when the current mode can be split there, else 0 */
+static ULONG vc7_split_line(struct VC4Base *VC4Base, WORD line)
+{
+    return (line > 0 && line < (LONG)VC4Base->vc4_VC7SplitMax) ? (ULONG)line : 0;
+}
+
+/* The screen below the line can have a wider bitmap than the one above: BitMapExtra is the front screen */
+static void vc7_split_pitch(struct BoardInfo *b, struct VC4Base *VC4Base)
+{
+    VC4Base->vc4_VC7SplitPitch = VC4Base->vc4_VC7Pitch;
+    if (b->BitMapExtra != NULL)
+        VC4Base->vc4_VC7SplitPitch = VC6_CalculateBytesPerRow(b, b->BitMapExtra->Width, (RGBFTYPE)VC4Base->vc4_VC7Fmt);
+}
+
 static void vc7_apply_cia_switch(struct VC4Base *VC4Base, UWORD enabled)
 {
     volatile UBYTE *ciab_pra  = (volatile UBYTE *)0xbfd000;
@@ -155,7 +187,7 @@ static void vc7_update_sprite_dlist(struct VC4Base *VC4Base)
     }
 
     LONG sx = (LONG)VC4Base->vc4_MouseX - (LONG)VC4Base->vc4_OffsetX;
-    LONG sy = (LONG)VC4Base->vc4_MouseY - (LONG)VC4Base->vc4_OffsetY;
+    LONG sy = (LONG)VC4Base->vc4_MouseY - (LONG)VC4Base->vc4_OffsetY + (LONG)vc7_split_line(VC4Base, VC4Base->vc4_VC7SpriteLine);
     if (VC4Base->vc4_ScaleX && VC4Base->vc4_ScaleX != 0x10000UL)
         sx = (sx * 0x10000L) / (LONG)VC4Base->vc4_ScaleX;
     if (VC4Base->vc4_ScaleY && VC4Base->vc4_ScaleY != 0x10000UL)
@@ -182,6 +214,25 @@ static void vc7_update_sprite_dlist(struct VC4Base *VC4Base)
     vc7_dlist_wr(VC4Base, VC4Base->vc4_VC7SpritePos0Idx, SCALER6_POS0_X((ULONG)sx) | SCALER6_POS0_Y((ULONG)sy));
     vc7_dlist_wr(VC4Base, VC4Base->vc4_VC7SpritePos2Idx, SCALER6_POS2_W((ULONG)vis_w) | SCALER6_POS2_H((ULONG)vis_h));
     vc7_dlist_wr(VC4Base, VC4Base->vc4_VC7SpritePtr1Idx, ptr);
+}
+
+/* Scaler part of a list entry. lbm = its place in the line buffer memory: two scaled entries must not share one */
+static ULONG vc7_scaler_words(struct VC4Base *VC4Base, ULONG idx, ULONG lbm)
+{
+    ULONG kernel_off = VC4Base->vc4_UseKernel
+        ? VC7_DLIST_KERNEL_OFFSET
+        : BUDDY_OFFSET(VC4Base->vc4_UnityKernel);
+
+    vc7_dlist_wr(VC4Base, idx++, lbm);
+    vc7_dlist_wr(VC4Base, idx++, SCALER6_PPF_AGC | ((VC4Base->vc4_ScaleX & 0xFFFFFUL) << 8));
+    vc7_dlist_wr(VC4Base, idx++, SCALER6_PPF_AGC | ((VC4Base->vc4_ScaleY & 0xFFFFFUL) << 8));
+    vc7_dlist_wr(VC4Base, idx++, 0UL);
+    vc7_dlist_wr(VC4Base, idx++, kernel_off);
+    vc7_dlist_wr(VC4Base, idx++, kernel_off);
+    vc7_dlist_wr(VC4Base, idx++, kernel_off);
+    vc7_dlist_wr(VC4Base, idx++, kernel_off);
+
+    return idx;
 }
 
 static void vc7_rebuild_rtg_dlist(struct VC4Base *VC4Base)
@@ -233,7 +284,44 @@ static void vc7_rebuild_rtg_dlist(struct VC4Base *VC4Base)
     VC4Base->vc4_VC7DstX = (UWORD)dst_x;
     VC4Base->vc4_VC7DstY = (UWORD)dst_y;
 
-    ULONG idx = VC7_DLIST_RTG_HEAD;
+    /* Split: the screen behind above the line, the front screen from the start of the video memory below it */
+    ULONG fb = VC4Base->vc4_VC7FbAddr;
+    VC4Base->vc4_VC7SplitMax = (VC4Base->vc4_VC7DlistWords >= VC7_DLIST_SPLIT_END) ? (UWORD)h : 0;
+    ULONG split = vc7_split_line(VC4Base, VC4Base->vc4_VC7YSplit);
+    ULONG fb_pitch = (ULONG)VC4Base->vc4_VC7Pitch;
+    if (VC4Base->vc4_VC7YSplit > 0 && VC4Base->vc4_VC7SplitMax == 0) {
+        /* Not enough list memory for a split: show the front screen in full */
+        fb = VC4Base->vc4_VC7MemBase;
+        fb_pitch = (ULONG)VC4Base->vc4_VC7SplitPitch;
+    }
+
+    /*
+     * Lines on the monitor and lines read from the bitmap, for the part above the line and the part below it.
+     * Scaled: both parts keep the scale of the whole screen, so nothing changes its size during a drag. The line is
+     * rounded down to a whole monitor line: rounded up, the last line above it would be half a line of the screen
+     * behind that is already covered. The part below may read one line more than is left of the front screen on the
+     * monitor; the bitmap has it.
+     */
+    ULONG up_dst = split ? split : dst_h, up_src = split ? split : h, low_dst = h - split, low_src = h - split;
+    if (split && !unity) {
+        ULONG scale = VC4Base->vc4_ScaleY;
+        up_dst = (split << 16) / scale;
+        up_src = (up_dst * scale + 0xFFFFUL) >> 16;
+        if (up_src < 2UL) {     /* the filter needs two bitmap lines (Linux: vc4_get_scaling_mode) */
+            up_dst = 0x10000UL / scale + 1UL;
+            up_src = (up_dst * scale + 0xFFFFUL) >> 16;
+        }
+        low_dst = (up_dst < dst_h) ? dst_h - up_dst : 0;
+        low_src = (low_dst * scale + 0xFFFFUL) >> 16;
+        if (low_src < 2UL) {    /* not even two bitmap lines are left below: the screen behind fills it all */
+            split = 0;
+            up_dst = dst_h;
+            up_src = h;
+        }
+    }
+
+    ULONG head = split ? vc7_free_list(VC4Base) : VC7_DLIST_RTG_HEAD;
+    ULONG idx = head;
 
     /* ---- Plane 0: Main RTG Framebuffer ---- */
     ULONG ctl0 = SCALER6_CTL0_VALID | fmt_bits;
@@ -247,33 +335,39 @@ static void vc7_rebuild_rtg_dlist(struct VC4Base *VC4Base)
     vc7_dlist_wr(VC4Base, idx++, SCALER6_POS0_X(dst_x) | SCALER6_POS0_Y(dst_y));
     vc7_dlist_wr(VC4Base, idx++, ctl2);
     if (!unity)
-        vc7_dlist_wr(VC4Base, idx++, SCALER6_POS1_W(dst_w) | SCALER6_POS1_H(dst_h));
-    vc7_dlist_wr(VC4Base, idx++, SCALER6_POS2_W(w) | SCALER6_POS2_H(h));
+        vc7_dlist_wr(VC4Base, idx++, SCALER6_POS1_W(dst_w) | SCALER6_POS1_H(up_dst));
+    vc7_dlist_wr(VC4Base, idx++, SCALER6_POS2_W(w) | SCALER6_POS2_H(up_src));
     vc7_dlist_wr(VC4Base, idx++, 0xc0c0c0c0UL); /* POS3 Context */
     vc7_dlist_wr(VC4Base, idx++, SCALER6_PTR0(VC7_UPM_BASE_RTG, VC7_UPM_HANDLE_RTG, 0UL));
-    vc7_dlist_wr(VC4Base, idx++, VC4Base->vc4_VC7FbAddr);
-    vc7_dlist_wr(VC4Base, idx++, (ULONG)VC4Base->vc4_VC7Pitch);
+    vc7_dlist_wr(VC4Base, idx++, fb);
+    vc7_dlist_wr(VC4Base, idx++, fb_pitch);
 
     if (is_clut)
         vc7_dlist_wr(VC4Base, idx++, SCALER6_PALETTE_8BIT(VC7_DLIST_CLUT_OFFSET));
 
-    if (!unity) {
-        ULONG kernel_off = VC4Base->vc4_UseKernel
-            ? VC7_DLIST_KERNEL_OFFSET
-            : BUDDY_OFFSET(VC4Base->vc4_UnityKernel);
-        ULONG ppf_x = SCALER6_PPF_AGC | ((VC4Base->vc4_ScaleX & 0xFFFFFUL) << 8);
-        ULONG ppf_y = SCALER6_PPF_AGC | ((VC4Base->vc4_ScaleY & 0xFFFFFUL) << 8);
-        vc7_dlist_wr(VC4Base, idx++, 0UL);
-        vc7_dlist_wr(VC4Base, idx++, ppf_x);
-        vc7_dlist_wr(VC4Base, idx++, ppf_y);
-        vc7_dlist_wr(VC4Base, idx++, 0UL);
-        vc7_dlist_wr(VC4Base, idx++, kernel_off);
-        vc7_dlist_wr(VC4Base, idx++, kernel_off);
-        vc7_dlist_wr(VC4Base, idx++, kernel_off);
-        vc7_dlist_wr(VC4Base, idx++, kernel_off);
-    }
+    if (!unity)
+        idx = vc7_scaler_words(VC4Base, idx, 0UL);
 
     vc7_dlist_wr(VC4Base, p0_start, ctl0 | SCALER6_CTL0_NEXT(idx - p0_start));
+
+    /* ---- Front screen below the split line: same width, format and scale ---- */
+    if (split) {
+        ULONG ps_start = idx++;
+        vc7_dlist_wr(VC4Base, idx++, SCALER6_POS0_X(dst_x) | SCALER6_POS0_Y(dst_y + up_dst));
+        vc7_dlist_wr(VC4Base, idx++, ctl2);
+        if (!unity)
+            vc7_dlist_wr(VC4Base, idx++, SCALER6_POS1_W(dst_w) | SCALER6_POS1_H(low_dst));
+        vc7_dlist_wr(VC4Base, idx++, SCALER6_POS2_W(w) | SCALER6_POS2_H(low_src));
+        vc7_dlist_wr(VC4Base, idx++, 0xc0c0c0c0UL);
+        vc7_dlist_wr(VC4Base, idx++, SCALER6_PTR0(VC7_UPM_BASE_SPLIT, VC7_UPM_HANDLE_SPLIT, 0UL));
+        vc7_dlist_wr(VC4Base, idx++, VC4Base->vc4_VC7MemBase);
+        vc7_dlist_wr(VC4Base, idx++, (ULONG)VC4Base->vc4_VC7SplitPitch);
+        if (is_clut)
+            vc7_dlist_wr(VC4Base, idx++, SCALER6_PALETTE_8BIT(VC7_DLIST_CLUT_OFFSET));
+        if (!unity)
+            idx = vc7_scaler_words(VC4Base, idx, VC7_LBM_WORDS(w < dst_w ? w : dst_w));
+        vc7_dlist_wr(VC4Base, ps_start, ctl0 | SCALER6_CTL0_NEXT(idx - ps_start));
+    }
 
     /* ---- Plane 1: Hardware Cursor Sprite ---- */
     if (VC4Base->vc4_VC7SpriteBuf) {
@@ -299,8 +393,12 @@ static void vc7_rebuild_rtg_dlist(struct VC4Base *VC4Base)
 
     vc7_dlist_wr(VC4Base, idx, SCALER6_CTL0_END);
 
+    if (head != VC4Base->vc4_VC7Head) {
+        VC4Base->vc4_VC7PrevHead = VC4Base->vc4_VC7Head;
+        VC4Base->vc4_VC7Head = head;
+    }
     if (VC4Base->vc4_Enabled)
-        vc7_set_dlist_head(VC4Base, VC7_DLIST_RTG_HEAD);
+        vc7_set_dlist_head(VC4Base, head);
 }
 
 static void vc7_render_sprite(struct VC4Base *VC4Base)
@@ -340,6 +438,9 @@ void VC7_InitHVS(struct VC4Base *VC4Base)
 
     /* Blank display list (END-only) */
     vc7_dlist_wr(VC4Base, VC7_DLIST_BLANK_HEAD, SCALER6_CTL0_END);
+    VC4Base->vc4_VC7Head = VC7_DLIST_RTG_HEAD;
+    VC4Base->vc4_VC7PrevHead = VC7_DLIST_RTG_HEAD;
+    VC4Base->vc4_VC7DlistWords = vc7_rd32((ULONG)VC4Base->vc4_HVS + VC7_HVS_CXM_SIZE);
 
     /* Allocate 32x48 ARGB8888 hardware sprite buffer */
     VC4Base->vc4_VC7SpriteBuf = (ULONG *)AllocMem(MAXSPRITEWIDTH * MAXSPRITEHEIGHT * 4UL,
@@ -410,7 +511,7 @@ UWORD VC7_SetSwitch(__REGA0(struct BoardInfo *b), __REGD0(UWORD enabled))
 
     if (VC4Base->vc4_HVS) {
         if (VC4Base->vc4_Enabled && VC4Base->vc4_VC7FbAddr)
-            vc7_set_dlist_head(VC4Base, VC7_DLIST_RTG_HEAD);
+            vc7_set_dlist_head(VC4Base, VC4Base->vc4_VC7Head);
         else
             vc7_set_dlist_head(VC4Base, VC7_DLIST_BLANK_HEAD);
     }
@@ -446,7 +547,28 @@ void VC7_SetPanning(__REGA0(struct BoardInfo *b), __REGA1(UBYTE *addr), __REGD0(
         VC4Base->vc4_VC7Width  = width;
         VC4Base->vc4_VC7Height = VC4Base->vc4_DispSize.height;
     }
+    vc7_split_pitch(b, VC4Base);
 
+    vc7_rebuild_rtg_dlist(VC4Base);
+}
+
+/*
+ * rtg.library calls this after SetPanning(). It does not write YSplit itself but compares it with the line it wants,
+ * so the driver has to keep it, like XOffset and YOffset. 0 = no split.
+ */
+void VC7_SetSplitPosition(__REGA0(struct BoardInfo *b), __REGD0(SHORT line))
+{
+    struct VC4Base *VC4Base = (struct VC4Base *)b->CardBase;
+
+    b->YSplit = line;
+    VC4Base->vc4_HasYSplit = TRUE;
+    if (line == VC4Base->vc4_VC7YSplit)
+        return;
+
+    VC4Base->vc4_VC7YSplit = line;
+    VC4Base->vc4_VC7SpriteLine = line;
+    VC4Base->vc4_VC7MemBase = (ULONG)b->MemoryBase;
+    vc7_split_pitch(b, VC4Base);
     vc7_rebuild_rtg_dlist(VC4Base);
 }
 
@@ -506,6 +628,7 @@ void VC7_SetSpritePosition(__REGA0(struct BoardInfo *b), __REGD0(WORD x), __REGD
     (void)format;
     VC4Base->vc4_MouseX = x;
     VC4Base->vc4_MouseY = y;
+    VC4Base->vc4_VC7SpriteLine = VC4Base->vc4_HasYSplit ? b->YSplit : 0;    /* rtg.library sets the new line here before SetSplitPosition() */
     vc7_update_sprite_dlist(VC4Base);
 }
 

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.14.0)
-project(VideoCore VERSION 2.50)
+project(VideoCore VERSION 2.97)
 
 include(cmake/verstring.cmake)
 get_verstring(VERSTRING)

@@ -19,6 +19,7 @@
 #include "mbox.h"
 #include "buddyalloc.h"
 #include "vblank.h"
+#include "split.h"
 
 UWORD VC6_CalculateBytesPerRow(REGARG(struct BoardInfo *b, "a0"), REGARG(UWORD width, "d0"), REGARG(RGBFTYPE format, "d7"))
 {
@@ -198,7 +199,8 @@ UWORD VC6_SetSwitch(REGARG(struct BoardInfo *b, "a0"), REGARG(UWORD enabled, "d0
 static ULONG VC6_SpriteWord(struct VC4Base *VC4Base)
 {
     LONG x = VC4Base->vc4_MouseX - VC4Base->vc4_LastPanning.lp_X;
-    LONG y = VC4Base->vc4_MouseY - VC4Base->vc4_LastPanning.lp_Y;
+    LONG y = VC4Base->vc4_MouseY - VC4Base->vc4_LastPanning.lp_Y +
+             (VC4Base->vc4_SplitFull ? 0 : VC4Base->vc4_SplitSpriteLine);
 
     if (VC4Base->vc4_ScaleX)
         x = 0x10000 * x / (LONG)VC4Base->vc4_ScaleX;
@@ -209,6 +211,41 @@ static ULONG VC6_SpriteWord(struct VC4Base *VC4Base)
     y += VC4Base->vc4_OffsetY;
 
     return VC6_POS0_X(x) | VC6_POS0_Y(y);
+}
+
+/*
+    The part below the split line: a copy of the plane at pos with its own place, height, bitmap and line buffer.
+    Returns the index behind it.
+*/
+static int VC6_LowerPlane(volatile uint32_t *displist, int pos, int cnt, ULONG offset_y, struct Split *split,
+                          struct BoardInfo *b, ULONG pitch, int unity, struct VC4Base *VC4Base)
+{
+    int words = cnt - pos;
+
+    for (int i = 0; i < words; i++)
+        wr32le(&displist[cnt + i], LE32(displist[pos + i]));
+
+    wr32le(&displist[cnt + 1], (LE32(displist[pos + 1]) & ~VC6_POS0_Y(0xfff)) | VC6_POS0_Y(offset_y + split->up_dst));
+
+    if (unity)
+    {
+        wr32le(&displist[cnt + 3], VC6_POS2_H(split->low_src) | (LE32(displist[pos + 3]) & 0xffff));
+        wr32le(&displist[cnt + 5], 0xc0000000 | (ULONG)b->MemoryBase);
+        wr32le(&displist[cnt + 7], pitch);
+    }
+    else
+    {
+        /* the word of the line buffer comes before the 8 last ones: two scales, scratch, four kernels */
+        wr32le(&displist[cnt + 3], VC6_POS1_H(split->low_dst) | (LE32(displist[pos + 3]) & 0xffff));
+        wr32le(&displist[cnt + 4], VC6_POS2_H(split->low_src) | (LE32(displist[pos + 4]) & 0xffff));
+        wr32le(&displist[cnt + 6], 0xc0000000 | (ULONG)b->MemoryBase);
+        wr32le(&displist[cnt + 8], pitch);
+        wr32le(&displist[cnt + words - 8], SPLIT_LBM_WORDS(b->ModeInfo->Width));
+    }
+
+    VC4Base->vc4_SplitStride = words;
+
+    return cnt + words;
 }
 
 void VC6_SetPanning(REGARG(struct BoardInfo *b, "a0"), REGARG(UBYTE *addr, "a1"), 
@@ -234,6 +271,14 @@ void VC6_SetPanning(REGARG(struct BoardInfo *b, "a0"), REGARG(UBYTE *addr, "a1")
     UWORD pos = 0;
     ULONG plane = -1;
     int offset_only = 0;
+    /* The front screen itself is given while the last split still stands (rtg.library ends it with the next call): no split */
+    BOOL front = (addr == (UBYTE *)b->MemoryBase);
+    ULONG line = front ? 0 : split_line(b, VC4Base->vc4_SplitLine);
+    ULONG low_pitch = (line && b->BitMapExtra != NULL) ? VC6_CalculateBytesPerRow(b, b->BitMapExtra->Width, format) : bytes_per_row;
+    BOOL hide_sprite = !VC4Base->vc4_SpriteVisible && (line || VC4Base->vc4_SplitShown);
+    ULONG sprite_lbm = 16 * b->ModeInfo->Width / 2;
+    ULONG top_addr, top_pitch = bytes_per_row, top_src, top_dst;
+    struct Split split;
 
     if (0) {
         bug("[VC4] SetPanning %lx %ld %ld %ld %lx\n", addr, width, x_offset, y_offset, format);
@@ -241,7 +286,8 @@ void VC6_SetPanning(REGARG(struct BoardInfo *b, "a0"), REGARG(UBYTE *addr, "a1")
 
     if (VC4Base->vc4_LastPanning.lp_Addr != NULL && 
         width == VC4Base->vc4_LastPanning.lp_Width &&
-        format == VC4Base->vc4_LastPanning.lp_Format)
+        format == VC4Base->vc4_LastPanning.lp_Format &&
+        line == VC4Base->vc4_SplitShown && (line == 0 || low_pitch == VC4Base->vc4_SplitPitch))
     {
         if (addr == VC4Base->vc4_LastPanning.lp_Addr && x_offset == VC4Base->vc4_LastPanning.lp_X && y_offset == VC4Base->vc4_LastPanning.lp_Y) {
             if (0) {
@@ -250,7 +296,8 @@ void VC6_SetPanning(REGARG(struct BoardInfo *b, "a0"), REGARG(UBYTE *addr, "a1")
             return;
         }
 
-        offset_only = 1;
+        /* A split list is always built again */
+        offset_only = (line == 0);
     }
 
     VC4Base->vc4_LastPanning.lp_Addr = addr;
@@ -258,6 +305,9 @@ void VC6_SetPanning(REGARG(struct BoardInfo *b, "a0"), REGARG(UBYTE *addr, "a1")
     VC4Base->vc4_LastPanning.lp_X = x_offset;
     VC4Base->vc4_LastPanning.lp_Y = y_offset;
     VC4Base->vc4_LastPanning.lp_Format = format;
+    VC4Base->vc4_SplitShown = line;
+    VC4Base->vc4_SplitPitch = low_pitch;
+    VC4Base->vc4_SplitFull = FALSE;
 
     if (format != RGBFB_CLUT &&
         b->ModeInfo->Width == VC4Base->vc4_DispSize.width &&
@@ -316,6 +366,31 @@ void VC6_SetPanning(REGARG(struct BoardInfo *b, "a0"), REGARG(UBYTE *addr, "a1")
                 calc_width, calc_height, offset_x, offset_y);
     }
 
+    top_addr = (ULONG)addr + y_offset * bytes_per_row + x_offset * bytes_per_pix;
+    top_src = b->ModeInfo->Height;
+    top_dst = unity ? top_src : calc_height;
+
+    if (line)
+    {
+        if (!unity && !split_fits(b))
+        {
+            /* Not enough line buffer memory for a split: show the front screen in full */
+            top_addr = (ULONG)b->MemoryBase;
+            top_pitch = low_pitch;
+            VC4Base->vc4_SplitFull = TRUE;
+            line = 0;
+        }
+        else if (split_lines(&split, line, top_src, top_dst, VC4Base->vc4_ScaleY, unity))
+        {
+            top_src = split.up_src;
+            top_dst = split.up_dst;
+            if (!unity)
+                sprite_lbm = 2 * SPLIT_LBM_WORDS(b->ModeInfo->Width);
+        }
+        else
+            line = 0;   /* nothing of the front screen is left on the display */
+    }
+
     volatile uint32_t *displist = (uint32_t *)0xf2404000;
    
     if (unity) {
@@ -324,22 +399,28 @@ void VC6_SetPanning(REGARG(struct BoardInfo *b, "a0"), REGARG(UBYTE *addr, "a1")
             pos = BUDDY_OFFSET(plane);
             wr32le(&displist[pos + 5], 0xc0000000 | (ULONG)addr + y_offset * bytes_per_row + x_offset * bytes_per_pix);
             if (VC4Base->vc4_SpriteVisible)
-                VC6_SetSpritePosition(b, VC4Base->vc4_MouseX, VC4Base->vc4_MouseY, format);
+                VBlank_WriteSprite(VC4Base, VC6_SpriteWord(VC4Base));   /* not SetSpritePosition(): BoardInfo has the old YSplit now */
         }
         else {
-            plane = BuddyAlloc(VC4Base, 8 + 20 + 4 + 8);
+            plane = BuddyAlloc(VC4Base, line ? SPLIT_DL_WORDS : 8 + 20 + 4 + 8);
+            if (plane == (ULONG)-1)
+            {
+                /* No room for the list: keep the one on the display, the next call tries again */
+                VC4Base->vc4_LastPanning.lp_Addr = NULL;
+                return;
+            }
             pos = BUDDY_OFFSET(plane);
             int cnt = pos + 1;
 
             VC4Base->vc4_PlaneCoord = &displist[cnt];
             wr32le(&displist[cnt++], VC6_POS0_X(offset_x) | VC6_POS0_Y(offset_y));
             wr32le(&displist[cnt++], (VC6_SCALER_POS2_ALPHA_MODE_FIXED << VC6_SCALER_POS2_ALPHA_MODE_SHIFT) | VC6_SCALER_POS2_ALPHA(0xfff));
-            wr32le(&displist[cnt++], VC6_POS2_H(b->ModeInfo->Height) | VC6_POS2_W(b->ModeInfo->Width));
+            wr32le(&displist[cnt++], VC6_POS2_H(top_src) | VC6_POS2_W(b->ModeInfo->Width));
             wr32le(&displist[cnt++], 0xdeadbeef);
 
-            wr32le(&displist[cnt++], 0xc0000000 | (ULONG)addr + y_offset * bytes_per_row + x_offset * bytes_per_pix);
+            wr32le(&displist[cnt++], 0xc0000000 | top_addr);
             wr32le(&displist[cnt++], 0xdeadbeef);
-            wr32le(&displist[cnt++], bytes_per_row);
+            wr32le(&displist[cnt++], top_pitch);
 
             wr32le(&displist[pos],
                 VC6_CONTROL_VALID
@@ -352,12 +433,16 @@ void VC6_SetPanning(REGARG(struct BoardInfo *b, "a0"), REGARG(UBYTE *addr, "a1")
             VC4Base->vc4_PlaneScalerX = NULL;
             VC4Base->vc4_PlaneScalerY = NULL;
 
+            VC4Base->vc4_SplitStride = 0;
+            if (line)
+                cnt = VC6_LowerPlane(displist, pos, cnt, offset_y, &split, b, low_pitch, unity, VC4Base);
+
             int mouse_pos = cnt;
             cnt = mouse_pos + 1;
 
             VBlank_DropSprite(VC4Base);
             VC4Base->vc4_MouseCoord = &displist[cnt];
-            wr32le(&displist[cnt++], VC6_SpriteWord(VC4Base));
+            wr32le(&displist[cnt++], hide_sprite ? (VC6_POS0_X(-1) | VC6_POS0_Y(-1)) : VC6_SpriteWord(VC4Base));
             wr32le(&displist[cnt++], (VC6_SCALER_POS2_ALPHA_MODE_PIPELINE << VC6_SCALER_POS2_ALPHA_MODE_SHIFT) | VC6_SCALER_POS2_ALPHA(0xfff));
             wr32le(&displist[cnt++], VC6_POS1_H(sprite_height) | VC6_POS1_W(sprite_width));
             wr32le(&displist[cnt++], VC6_POS2_H(MAXSPRITEHEIGHT) | VC6_POS2_W(MAXSPRITEWIDTH));
@@ -373,7 +458,7 @@ void VC6_SetPanning(REGARG(struct BoardInfo *b, "a0"), REGARG(UBYTE *addr, "a1")
             wr32le(&displist[cnt++], 0xc0000000 | (0x300 << 2));
 
             // LMB address - just behind LMB of main plane
-            wr32le(&displist[cnt++], 16 * b->ModeInfo->Width / 2);
+            wr32le(&displist[cnt++], sprite_lbm);
 
             // Write PPF Scaling
             wr32le(&displist[cnt++], (scale << 8) | VC4Base->vc4_Scaler | VC4Base->vc4_Phase);
@@ -425,26 +510,32 @@ void VC6_SetPanning(REGARG(struct BoardInfo *b, "a0"), REGARG(UBYTE *addr, "a1")
             pos = BUDDY_OFFSET(plane);
             wr32le(&displist[pos + 6], 0xc0000000 | (ULONG)addr + y_offset * bytes_per_row + x_offset * bytes_per_pix);
             if (VC4Base->vc4_SpriteVisible)
-                VC6_SetSpritePosition(b, VC4Base->vc4_MouseX, VC4Base->vc4_MouseY, format);
+                VBlank_WriteSprite(VC4Base, VC6_SpriteWord(VC4Base));   /* not SetSpritePosition(): BoardInfo has the old YSplit now */
         }
         else 
         {
-            plane = BuddyAlloc(VC4Base, 2*20 + 4 + 8);
+            plane = BuddyAlloc(VC4Base, line ? SPLIT_DL_WORDS : 2*20 + 4 + 8);
+            if (plane == (ULONG)-1)
+            {
+                /* No room for the list: keep the one on the display, the next call tries again */
+                VC4Base->vc4_LastPanning.lp_Addr = NULL;
+                return;
+            }
             pos = BUDDY_OFFSET(plane);
             int cnt = pos + 1;
 
             VC4Base->vc4_PlaneCoord = &displist[cnt];
             wr32le(&displist[cnt++], VC6_POS0_X(offset_x) | VC6_POS0_Y(offset_y));
             wr32le(&displist[cnt++], (VC6_SCALER_POS2_ALPHA_MODE_FIXED << VC6_SCALER_POS2_ALPHA_MODE_SHIFT) | VC6_SCALER_POS2_ALPHA(0xfff));
-            wr32le(&displist[cnt++], VC6_POS1_H(calc_height) | VC6_POS1_W(calc_width));
-            wr32le(&displist[cnt++], VC6_POS2_H(b->ModeInfo->Height) | VC6_POS2_W(b->ModeInfo->Width));
+            wr32le(&displist[cnt++], VC6_POS1_H(top_dst) | VC6_POS1_W(calc_width));
+            wr32le(&displist[cnt++], VC6_POS2_H(top_src) | VC6_POS2_W(b->ModeInfo->Width));
             wr32le(&displist[cnt++], 0xdeadbeef); // Scratch written by HVS
 
-            wr32le(&displist[cnt++], 0xc0000000 | (ULONG)addr + y_offset * bytes_per_row + x_offset * bytes_per_pix);
+            wr32le(&displist[cnt++], 0xc0000000 | top_addr);
             wr32le(&displist[cnt++], 0xdeadbeef); // Scratch written by HVS
 
             // Write pitch
-            wr32le(&displist[cnt++], bytes_per_row);
+            wr32le(&displist[cnt++], top_pitch);
 
             // Palette mode - offset of palette placed in dlist
             if (format == RGBFB_CLUT) {
@@ -482,12 +573,16 @@ void VC6_SetPanning(REGARG(struct BoardInfo *b, "a0"), REGARG(UBYTE *addr, "a1")
                 mode_table[format]
             );
 
+            VC4Base->vc4_SplitStride = 0;
+            if (line)
+                cnt = VC6_LowerPlane(displist, pos, cnt, offset_y, &split, b, low_pitch, unity, VC4Base);
+
             int mouse_pos = cnt;
             cnt = mouse_pos + 1;
 
             VBlank_DropSprite(VC4Base);
             VC4Base->vc4_MouseCoord = &displist[cnt];
-            wr32le(&displist[cnt++], VC6_SpriteWord(VC4Base));
+            wr32le(&displist[cnt++], hide_sprite ? (VC6_POS0_X(-1) | VC6_POS0_Y(-1)) : VC6_SpriteWord(VC4Base));
             wr32le(&displist[cnt++], (VC6_SCALER_POS2_ALPHA_MODE_PIPELINE << VC6_SCALER_POS2_ALPHA_MODE_SHIFT) | VC6_SCALER_POS2_ALPHA(0xfff));
             wr32le(&displist[cnt++], VC6_POS1_H(sprite_height) | VC6_POS1_W(sprite_width));
             wr32le(&displist[cnt++], VC6_POS2_H(MAXSPRITEHEIGHT) | VC6_POS2_W(MAXSPRITEWIDTH));
@@ -503,7 +598,7 @@ void VC6_SetPanning(REGARG(struct BoardInfo *b, "a0"), REGARG(UBYTE *addr, "a1")
             wr32le(&displist[cnt++], 0xc0000000 | (0x300 << 2));
 
             // LMB address - just behind LMB of main plane
-            wr32le(&displist[cnt++], 16 * b->ModeInfo->Width / 2);
+            wr32le(&displist[cnt++], sprite_lbm);
 
             // Write PPF Scaling
             wr32le(&displist[cnt++], (scale << 8) | VC4Base->vc4_Scaler | VC4Base->vc4_Phase);
@@ -553,12 +648,44 @@ void VC6_SetPanning(REGARG(struct BoardInfo *b, "a0"), REGARG(UBYTE *addr, "a1")
         volatile ULONG *stat = (ULONG*)(0xf2400000 + SCALER_DISPSTAT1);
 
         // Wait for vertical blank before updating the display list
-        do { asm volatile("nop"); } while((LE32(*stat) & 0xfff) != VC4Base->vc4_DispSize.height);
+        // or at most 100 ms, if the output is stopped
+        ULONG t0 = LE32(*(volatile ULONG *)0xf2003004);
+        BOOL stopped = FALSE;
 
+        for (;;)
+        {
+            do
+            {
+                asm volatile("nop");
+                stopped = LE32(*(volatile ULONG *)0xf2003004) - t0 > 100000;
+            } while((LE32(*stat) & 0xfff) != VC4Base->vc4_DispSize.height && !stopped);
+
+            /* An interrupt in between would move the switch into the next picture, which still reads the old list */
+            Disable();
+            if ((LE32(*stat) & 0xfff) == VC4Base->vc4_DispSize.height || stopped)
+                break;
+            Enable();
+        }
         wr32le((volatile uint32_t *)0xf2400024, pos);
+        Enable();
         BuddyFree(VC4Base, VC4Base->vc4_ActivePlane);
         VC4Base->vc4_ActivePlane = plane;
     }
+}
+
+/* rtg.library: the line where the front screen starts, 0 = no split. SetPanning() has been called before */
+void VC6_SetSplitPosition(REGARG(struct BoardInfo *b, "a0"), REGARG(SHORT line, "d0"))
+{
+    struct VC4Base *VC4Base = (struct VC4Base *)b->CardBase;
+
+    b->YSplit = line;
+    VC4Base->vc4_HasYSplit = TRUE;
+    VC4Base->vc4_SplitLine = line;
+    VC4Base->vc4_SplitSpriteLine = split_line(b, line);
+
+    if (VC4Base->vc4_LastPanning.lp_Addr != NULL)
+        VC6_SetPanning(b, VC4Base->vc4_LastPanning.lp_Addr, VC4Base->vc4_LastPanning.lp_Width, VC4Base->vc4_LastPanning.lp_X,
+                   VC4Base->vc4_LastPanning.lp_Y, VC4Base->vc4_LastPanning.lp_Format);
 }
 
 void VC6_SetColorArray(REGARG(struct BoardInfo *b, "a0"), REGARG(UWORD start, "d0"), REGARG(UWORD num, "d1"))
@@ -738,6 +865,7 @@ void VC6_SetSpritePosition(REGARG(struct BoardInfo *b, "a0"), REGARG(WORD x, "d0
 
     VC4Base->vc4_MouseX = x;
     VC4Base->vc4_MouseY = y;
+    VC4Base->vc4_SplitSpriteLine = VC4Base->vc4_HasYSplit ? split_line(b, b->YSplit) : 0;   /* rtg.library sets the new line before SetSplitPosition() */
 
     VBlank_WriteSprite(VC4Base, VC6_SpriteWord(VC4Base));
 }

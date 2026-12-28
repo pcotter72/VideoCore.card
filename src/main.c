@@ -339,6 +339,13 @@ static int FindCard(REGARG(struct BoardInfo* bi, "a0"), REGARG(struct VC4Base *V
 
     VC4Base->vc4_ActivePlane = -1;
     VC4Base->vc4_RetireCount = 0;
+    VC4Base->vc4_HasYSplit = FALSE;
+    VC4Base->vc4_SplitFull = FALSE;
+    VC4Base->vc4_SplitLine = 0;
+    VC4Base->vc4_SplitSpriteLine = 0;
+    VC4Base->vc4_SplitShown = 0;
+    VC4Base->vc4_SplitPitch = 0;
+    VC4Base->vc4_SplitStride = 0;
 
     VC4Base->vc4_VideoCore6 = 0;
 
@@ -441,6 +448,11 @@ static void vc4_Task()
                                 wr32le(&VC4Base->vc4_Kernel[2], kernel_start);
                                 wr32le(&VC4Base->vc4_Kernel[3], kernel_start);
 
+                                /* The plane below a split line uses the same kernel */
+                                if (VC4Base->vc4_SplitStride && VC4Base->vc4_PlaneScalerX)
+                                    for (int i = 0; i < 4; i++)
+                                        wr32le(&VC4Base->vc4_Kernel[VC4Base->vc4_SplitStride + i], kernel_start);
+
                                 wr32le(&VC4Base->vc4_MouseCoord[12], kernel_start);
                                 wr32le(&VC4Base->vc4_MouseCoord[13], kernel_start);
                                 wr32le(&VC4Base->vc4_MouseCoord[14], kernel_start);
@@ -474,11 +486,15 @@ static void vc4_Task()
                                 ULONG val = LE32(*VC4Base->vc4_PlaneScalerX);
                                 val = (val & 0x3fffffff) | (vmsg->SetScaler.val << 30);
                                 wr32le(VC4Base->vc4_PlaneScalerX, val);
+                                if (VC4Base->vc4_SplitStride)
+                                    wr32le(VC4Base->vc4_PlaneScalerX + VC4Base->vc4_SplitStride, val);
                             }
                             if (VC4Base->vc4_PlaneScalerY) {
                                 ULONG val = LE32(*VC4Base->vc4_PlaneScalerY);
                                 val = (val & 0x3fffffff) | (vmsg->SetScaler.val << 30);
                                 wr32le(VC4Base->vc4_PlaneScalerY, val);
+                                if (VC4Base->vc4_SplitStride)
+                                    wr32le(VC4Base->vc4_PlaneScalerY + VC4Base->vc4_SplitStride, val);
                             }
 
                             if (VC4Base->vc4_ScaleX != 0x10000) {
@@ -509,11 +525,15 @@ static void vc4_Task()
                                 ULONG val = LE32(*VC4Base->vc4_PlaneScalerX);
                                 val = (val & 0xffffff00) | (vmsg->SetPhase.val & 0xff);
                                 wr32le(VC4Base->vc4_PlaneScalerX, val);
+                                if (VC4Base->vc4_SplitStride)
+                                    wr32le(VC4Base->vc4_PlaneScalerX + VC4Base->vc4_SplitStride, val);
                             }
                             if (VC4Base->vc4_PlaneScalerY) {
                                 ULONG val = LE32(*VC4Base->vc4_PlaneScalerY);
                                 val = (val & 0xffffff00) | (vmsg->SetPhase.val & 0xff);
                                 wr32le(VC4Base->vc4_PlaneScalerY, val);
+                                if (VC4Base->vc4_SplitStride)
+                                    wr32le(VC4Base->vc4_PlaneScalerY + VC4Base->vc4_SplitStride, val);
                             }
 
                             if (VC4Base->vc4_ScaleX != 0x10000) {
@@ -608,6 +628,8 @@ static int InitCard(REGARG(struct BoardInfo* bi, "a0"), REGARG(const char **Tool
         bi->SetDAC = (void *)VC7_SetDAC;
         bi->SetGC = (void *)VC7_SetGC;
         bi->SetPanning = (void *)VC7_SetPanning;
+        bi->SetSplitPosition = (void *)VC7_SetSplitPosition;
+        bi->Flags |= BIF_VGASCREENSPLIT;
         bi->CalculateBytesPerRow = (void *)VC6_CalculateBytesPerRow;
         bi->CalculateMemory = (void *)VC6_CalculateMemory;
         bi->GetCompatibleFormats = (void *)VC6_GetCompatibleFormats;
@@ -638,6 +660,8 @@ static int InitCard(REGARG(struct BoardInfo* bi, "a0"), REGARG(const char **Tool
         bi->SetDAC = (void *)VC6_SetDAC;
         bi->SetGC = (void *)VC6_SetGC;
         bi->SetPanning = (void *)VC6_SetPanning;
+        bi->SetSplitPosition = (void *)VC6_SetSplitPosition;
+        bi->Flags |= BIF_VGASCREENSPLIT;
         bi->CalculateBytesPerRow = (void *)VC6_CalculateBytesPerRow;
         bi->CalculateMemory = (void *)VC6_CalculateMemory;
         bi->GetCompatibleFormats = (void *)VC6_GetCompatibleFormats;
@@ -704,6 +728,8 @@ static int InitCard(REGARG(struct BoardInfo* bi, "a0"), REGARG(const char **Tool
         bi->SetDAC = (void *)SetDAC;
         bi->SetGC = (void *)SetGC;
         bi->SetPanning = (void *)SetPanning;
+        bi->SetSplitPosition = (void *)SetSplitPosition;
+        bi->Flags |= BIF_VGASCREENSPLIT;
         bi->CalculateBytesPerRow = (void *)CalculateBytesPerRow;
         bi->CalculateMemory = (void *)CalculateMemory;
         bi->GetCompatibleFormats = (void *)GetCompatibleFormats;
