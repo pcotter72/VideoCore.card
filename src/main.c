@@ -346,6 +346,7 @@ static int FindCard(REGARG(struct BoardInfo* bi, "a0"), REGARG(struct VC4Base *V
     VC4Base->vc4_SplitShown = 0;
     VC4Base->vc4_SplitPitch = 0;
     VC4Base->vc4_SplitStride = 0;
+    VC4Base->vc4_SplitBehind = 0;
 
     VC4Base->vc4_VideoCore6 = 0;
 
@@ -388,6 +389,45 @@ static int FindCard(REGARG(struct BoardInfo* bi, "a0"), REGARG(struct VC4Base *V
 
 #include "messages.h"
 
+/* First of the 7 last words of the pointer plane: two scales, scratch, four kernels. On VideoCore VI the list has one word more. NULL on VideoCore VII */
+static volatile uint32_t *vc4_MouseScaler(struct VC4Base *VC4Base)
+{
+    if (VC4Base->vc4_MouseCoord == NULL)
+        return NULL;
+
+    return &VC4Base->vc4_MouseCoord[VC4Base->vc4_VideoCore6 ? 10 : 9];
+}
+
+/* Changes bits of the two scales of the pointer plane */
+static void vc4_SetMouseScaler(struct VC4Base *VC4Base, ULONG keep, ULONG bits)
+{
+    volatile uint32_t *scaler = vc4_MouseScaler(VC4Base);
+
+    if (scaler != NULL && VC4Base->vc4_ScaleX != 0x10000)
+    {
+        wr32le(&scaler[0], (LE32(scaler[0]) & keep) | bits);
+        wr32le(&scaler[1], (LE32(scaler[1]) & keep) | bits);
+    }
+}
+
+/* Puts the new scaling kernel into the planes of the list on the display. A plane shown 1:1 has the unity kernel and keeps it */
+static void vc4_NewKernel(struct VC4Base *VC4Base, ULONG old_kernel, ULONG new_kernel)
+{
+    volatile uint32_t *place[3] = { VC4Base->vc4_Kernel, NULL, vc4_MouseScaler(VC4Base) };
+
+    /* The plane below a split line */
+    if (VC4Base->vc4_Kernel && VC4Base->vc4_SplitStride)
+        place[1] = VC4Base->vc4_Kernel + VC4Base->vc4_SplitStride;
+
+    if (place[2])
+        place[2] += 3;
+
+    for (int p = 0; p < 3; p++)
+        if (place[p] != NULL && LE32(place[p][0]) == old_kernel)
+            for (int i = 0; i < 4; i++)
+                wr32le(&place[p][i], new_kernel);
+}
+
 static void vc4_Task()
 {
     struct ExecBase *SysBase = *(struct ExecBase **)4;
@@ -419,44 +459,35 @@ static void vc4_Task()
 
                     switch (vmsg->cmd) {
                         case VCMD_SET_KERNEL:
+                            if (VC4Base->vc4_VideoCore7) {
+                                VC7_SetKernel(VC4Base, vmsg->SetKernel.kernel != 0, vmsg->SetKernel.b, vmsg->SetKernel.c);
+                                break;
+                            }
+
                             new_scaling_kernel = BuddyAlloc(VC4Base, 11);
+                            /* Display list memory full: the old kernel stays */
+                            if (new_scaling_kernel == 0xffffffff)
+                                break;
                             kernel_start = BUDDY_OFFSET(new_scaling_kernel);
 
                             if (vmsg->SetKernel.kernel) {
-                                if (VC4Base->vc4_VideoCore7)
-                                    compute_scaling_kernel((uint32_t *)VC4Base->vc4_VC7DlistBase, kernel_start, vmsg->SetKernel.b, vmsg->SetKernel.c);
-                                else if (VC4Base->vc4_VideoCore6)
+                                if (VC4Base->vc4_VideoCore6)
                                     compute_scaling_kernel((uint32_t *)0xf2404000, kernel_start, vmsg->SetKernel.b, vmsg->SetKernel.c);
                                 else
                                     compute_scaling_kernel((uint32_t *)0xf2402000, kernel_start, vmsg->SetKernel.b, vmsg->SetKernel.c);
                             }
                             else {
-                                if (VC4Base->vc4_VideoCore7)
-                                    compute_nearest_neighbour_kernel((uint32_t *)VC4Base->vc4_VC7DlistBase, kernel_start);
-                                else if (VC4Base->vc4_VideoCore6)
+                                if (VC4Base->vc4_VideoCore6)
                                     compute_nearest_neighbour_kernel((uint32_t *)0xf2404000, kernel_start);
                                 else
                                     compute_nearest_neighbour_kernel((uint32_t *)0xf2402000, kernel_start);
                             }
-                            if (VC4Base->vc4_Kernel)
+                            if (VC4Base->vc4_MouseCoord)
                             {
                                 // Wait for vertical blank before updating the display list
                                 do { asm volatile("nop"); } while((LE32(*stat) & 0xfff) != VC4Base->vc4_DispSize.height);
 
-                                wr32le(&VC4Base->vc4_Kernel[0], kernel_start);
-                                wr32le(&VC4Base->vc4_Kernel[1], kernel_start);
-                                wr32le(&VC4Base->vc4_Kernel[2], kernel_start);
-                                wr32le(&VC4Base->vc4_Kernel[3], kernel_start);
-
-                                /* The plane below a split line uses the same kernel */
-                                if (VC4Base->vc4_SplitStride && VC4Base->vc4_PlaneScalerX)
-                                    for (int i = 0; i < 4; i++)
-                                        wr32le(&VC4Base->vc4_Kernel[VC4Base->vc4_SplitStride + i], kernel_start);
-
-                                wr32le(&VC4Base->vc4_MouseCoord[12], kernel_start);
-                                wr32le(&VC4Base->vc4_MouseCoord[13], kernel_start);
-                                wr32le(&VC4Base->vc4_MouseCoord[14], kernel_start);
-                                wr32le(&VC4Base->vc4_MouseCoord[15], kernel_start);
+                                vc4_NewKernel(VC4Base, BUDDY_OFFSET(VC4Base->vc4_ScalingKernel), kernel_start);
                             }
                             BuddyFree(VC4Base, VC4Base->vc4_ScalingKernel);
                             VC4Base->vc4_ScalingKernel = new_scaling_kernel;
@@ -487,25 +518,25 @@ static void vc4_Task()
                                 val = (val & 0x3fffffff) | (vmsg->SetScaler.val << 30);
                                 wr32le(VC4Base->vc4_PlaneScalerX, val);
                                 if (VC4Base->vc4_SplitStride)
+                                {
+                                    /* the plane below the line may have another scale */
+                                    val = (LE32(VC4Base->vc4_PlaneScalerX[VC4Base->vc4_SplitStride]) & 0x3fffffff) | (vmsg->SetScaler.val << 30);
                                     wr32le(VC4Base->vc4_PlaneScalerX + VC4Base->vc4_SplitStride, val);
+                                }
                             }
                             if (VC4Base->vc4_PlaneScalerY) {
                                 ULONG val = LE32(*VC4Base->vc4_PlaneScalerY);
                                 val = (val & 0x3fffffff) | (vmsg->SetScaler.val << 30);
                                 wr32le(VC4Base->vc4_PlaneScalerY, val);
                                 if (VC4Base->vc4_SplitStride)
+                                {
+                                    /* the plane below the line may have another scale */
+                                    val = (LE32(VC4Base->vc4_PlaneScalerY[VC4Base->vc4_SplitStride]) & 0x3fffffff) | (vmsg->SetScaler.val << 30);
                                     wr32le(VC4Base->vc4_PlaneScalerY + VC4Base->vc4_SplitStride, val);
+                                }
                             }
 
-                            if (VC4Base->vc4_ScaleX != 0x10000) {
-                                ULONG val = LE32(VC4Base->vc4_MouseCoord[9]);
-                                val = (val & 0x3fffffff) | (vmsg->SetScaler.val << 30);
-                                wr32le(&VC4Base->vc4_MouseCoord[9], val);
-
-                                val = LE32(VC4Base->vc4_MouseCoord[10]);
-                                val = (val & 0x3fffffff) | (vmsg->SetScaler.val << 30);
-                                wr32le(&VC4Base->vc4_MouseCoord[10], val);
-                            }
+                            vc4_SetMouseScaler(VC4Base, 0x3fffffff, vmsg->SetScaler.val << 30);
                             break;
                         
                         case VCMD_GET_PHASE:
@@ -526,25 +557,25 @@ static void vc4_Task()
                                 val = (val & 0xffffff00) | (vmsg->SetPhase.val & 0xff);
                                 wr32le(VC4Base->vc4_PlaneScalerX, val);
                                 if (VC4Base->vc4_SplitStride)
+                                {
+                                    /* the plane below the line may have another scale */
+                                    val = (LE32(VC4Base->vc4_PlaneScalerX[VC4Base->vc4_SplitStride]) & 0xffffff00) | (vmsg->SetPhase.val & 0xff);
                                     wr32le(VC4Base->vc4_PlaneScalerX + VC4Base->vc4_SplitStride, val);
+                                }
                             }
                             if (VC4Base->vc4_PlaneScalerY) {
                                 ULONG val = LE32(*VC4Base->vc4_PlaneScalerY);
                                 val = (val & 0xffffff00) | (vmsg->SetPhase.val & 0xff);
                                 wr32le(VC4Base->vc4_PlaneScalerY, val);
                                 if (VC4Base->vc4_SplitStride)
+                                {
+                                    /* the plane below the line may have another scale */
+                                    val = (LE32(VC4Base->vc4_PlaneScalerY[VC4Base->vc4_SplitStride]) & 0xffffff00) | (vmsg->SetPhase.val & 0xff);
                                     wr32le(VC4Base->vc4_PlaneScalerY + VC4Base->vc4_SplitStride, val);
+                                }
                             }
 
-                            if (VC4Base->vc4_ScaleX != 0x10000) {
-                                ULONG val = LE32(VC4Base->vc4_MouseCoord[9]);
-                                val = (val & 0xffffff00) | (vmsg->SetPhase.val & 0xff);
-                                wr32le(&VC4Base->vc4_MouseCoord[9], val);
-
-                                val = LE32(VC4Base->vc4_MouseCoord[10]);
-                                val = (val & 0xffffff00) | (vmsg->SetPhase.val & 0xff);
-                                wr32le(&VC4Base->vc4_MouseCoord[10], val);
-                            }
+                            vc4_SetMouseScaler(VC4Base, 0xffffff00, vmsg->SetPhase.val & 0xff);
                             break;
                         
                         case VCMD_UPDATE_UNICAM_DL:
@@ -555,7 +586,11 @@ static void vc4_Task()
                                 if (ub != NULL && (ub->lib_Version > 1 || (ub->lib_Version == 1 && ub->lib_Revision >= 2))) {
                                     ULONG sz = (7 + UnicamConstructDL(NULL, 0)) & ~7;
                                     ULONG idx = BuddyAlloc(VC4Base, sz);
-                                    
+
+                                    /* Display list memory full: the old list stays */
+                                    if (idx == 0xffffffff)
+                                        break;
+
                                     /* Alloc slot for unicam displaylist and initialize it by unicam itself */
                                     if (VC4Base->vc4_VideoCore6) {
                                         UnicamConstructDL((APTR)0xf2404000, BUDDY_OFFSET(idx));

@@ -21,6 +21,22 @@ struct Split
     ULONG   up_src;
     ULONG   low_dst;
     ULONG   low_src;
+    ULONG   low_lbm;    /* place of the lower plane in the line buffer */
+};
+
+/* The screen behind, when its mode has another size than the one of the front screen: shown as if it was alone */
+struct Behind
+{
+    ULONG   id;         /* its resolution, 0 = nothing to do */
+    ULONG   width;      /* of its mode */
+    ULONG   height;
+    ULONG   scale_x;    /* 16.16, bitmap pixels per display pixel */
+    ULONG   scale_y;
+    ULONG   x;          /* its picture on the display */
+    ULONG   y;
+    ULONG   dst_w;
+    ULONG   dst_h;
+    ULONG   src_h;      /* lines read from the bitmap */
 };
 
 /* The line, 0 = the current mode is not split there */
@@ -64,6 +80,101 @@ static inline BOOL split_lines(struct Split *s, ULONG line, ULONG h, ULONG dst_h
     s->low_src = (s->low_dst * scale + 0xffffUL) >> 16;
 
     return s->low_src >= 2;
+}
+
+/*
+    Finds the mode of the screen behind. rtg.library 43 and later keep its ViewPort in BoardInfo while the display is
+    split; the bitmap given to SetPanning() is enlarged to the size of the front mode, so its width says nothing.
+    Call it only after SetSplitPosition() with a line: the BoardInfo of rtg.library 40.39 ends before these fields.
+    When BoardInfo does not (yet) belong to the bitmap at addr, there is nothing to do.
+*/
+static inline ULONG split_behind(struct BoardInfo *b, struct VC4Base *VC4Base, UBYTE *addr, struct Behind *h)
+{
+    struct ViewPort *vp = b->backViewPort;
+    struct BitMapExtra *extra = b->backExtra;
+    struct LibResolution *res;
+    struct ModeInfo *mode = NULL;
+    ULONG id, factor_y, scale, scale_x, scale_y;
+
+    h->id = 0;
+
+    if (vp == NULL || extra == NULL || extra->RenderInfo.Memory != (APTR)addr ||
+        vp->ColorMap == NULL || vp->ColorMap->cm_vp != vp)
+        return 0;
+
+    id = vp->ColorMap->VPModeID & ~0xfffUL;
+    for (res = (struct LibResolution *)b->ResolutionsList.mlh_Head; res->Node.ln_Succ != NULL; res = (struct LibResolution *)res->Node.ln_Succ)
+    {
+        if (res->DisplayID == id)
+        {
+            for (int i = CHUNKY; i < MAXMODES && mode == NULL; i++)
+                mode = res->Modes[i];
+            break;
+        }
+    }
+
+    if (mode == NULL || mode->Width < 16 || mode->Height < 16 || mode->Width > 4095 || mode->Height > 4095)
+        return 0;
+
+    /* The same picture size as the front screen: both share one scale */
+    if (mode->Width == b->ModeInfo->Width && mode->Height == b->ModeInfo->Height &&
+        ((mode->Flags ^ b->ModeInfo->Flags) & GMF_DOUBLESCAN) == 0)
+        return 0;
+
+    if (SPLIT_LBM_WORDS(mode->Width) + SPLIT_LBM_WORDS(b->ModeInfo->Width) + SPLIT_LBM_WORDS(MAXSPRITEWIDTH) > SPLIT_LBM_SIZE)
+        return 0;
+
+    /* The calculation of SetPanning() for a screen which is alone */
+    factor_y = (mode->Flags & GMF_DOUBLESCAN) ? 0x20000 : 0x10000;
+    scale_x = 0x10000UL * mode->Width / VC4Base->vc4_DispSize.width;
+    scale_y = factor_y * mode->Height / VC4Base->vc4_DispSize.height;
+    if (scale_x == 0 || scale_y == 0)
+        return 0;
+
+    scale = ((factor_y * mode->Height) / scale_x) > VC4Base->vc4_DispSize.height ? scale_y : scale_x;
+    if (VC4Base->vc4_IntegerScaler && scale <= 0x10000)
+        scale = 0x10000 / (0x10000 / scale);
+
+    h->width = mode->Width;
+    h->height = mode->Height;
+    h->scale_x = scale;
+    h->scale_y = (mode->Flags & GMF_DOUBLESCAN) ? scale >> 1 : scale;
+    h->dst_w = (0x10000UL * mode->Width) / scale;
+    h->dst_h = (factor_y * mode->Height) / scale;
+    h->src_h = mode->Height;
+    if (h->dst_w > VC4Base->vc4_DispSize.width || h->dst_h > VC4Base->vc4_DispSize.height)
+        return 0;
+    h->x = (VC4Base->vc4_DispSize.width - h->dst_w) >> 1;
+    h->y = (VC4Base->vc4_DispSize.height - h->dst_h) >> 1;
+    h->id = id | 1;
+
+    return h->id;
+}
+
+/*
+    The front screen starts at the display line end, its left edge is front_x: leaves of the screen behind what is above it.
+    The filter needs two lines of the bitmap: when less is left, a few display lines more stay, under the plane of the front
+    screen, which is drawn later. When there is nothing left, or they would show beside a narrower front screen, the plane is
+    moved off the display like a hidden pointer.
+*/
+static inline void split_cover(struct Behind *h, ULONG end, ULONG front_x)
+{
+    ULONG lines = end > h->y ? end - h->y : 0;
+
+    if (lines * h->scale_y <= 0x10000UL)
+    {
+        if (lines == 0 || front_x > h->x)
+        {
+            h->x = (ULONG)-1;
+            h->y = (ULONG)-1;
+        }
+        lines = 0x10000UL / h->scale_y + 1;
+    }
+    if (lines >= h->dst_h)
+        return;
+
+    h->dst_h = lines;
+    h->src_h = (lines * h->scale_y + 0xffffUL) >> 16;
 }
 
 #endif // SRC_SPLIT_H_

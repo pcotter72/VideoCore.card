@@ -54,6 +54,7 @@
     ((((ULONG)(upm_base) & 0x1FFFUL) << 16) | (((ULONG)(handle) & 0x1FUL) << 10) | ((ULONG)(phys_hi) & 0xFFUL))
 
 #define SCALER6_PPF_AGC              (1UL << 30)
+#define SCALER6_PPF_NOINTERP         (1UL << 31)
 #define SCALER6_PALETTE_8BIT(idx)    (0xC0000000UL | ((ULONG)(idx) << 2))
 
 static inline ULONG vc7_rd32(ULONG addr)
@@ -216,16 +217,21 @@ static void vc7_update_sprite_dlist(struct VC4Base *VC4Base)
     vc7_dlist_wr(VC4Base, VC4Base->vc4_VC7SpritePtr1Idx, ptr);
 }
 
+/* The nearest neighbour kernel is used without interpolation between its phases (Linux: vc4_write_ppf) */
+static ULONG vc7_nointerp(ULONG kernel)
+{
+    return kernel == VC7_DLIST_NEAREST_OFFSET ? SCALER6_PPF_NOINTERP : 0UL;
+}
+
 /* Scaler part of a list entry. lbm = its place in the line buffer memory: two scaled entries must not share one */
 static ULONG vc7_scaler_words(struct VC4Base *VC4Base, ULONG idx, ULONG lbm)
 {
-    ULONG kernel_off = VC4Base->vc4_UseKernel
-        ? VC7_DLIST_KERNEL_OFFSET
-        : BUDDY_OFFSET(VC4Base->vc4_UnityKernel);
+    ULONG kernel_off = VC4Base->vc4_VC7Kernel;
+    ULONG ppf = SCALER6_PPF_AGC | vc7_nointerp(kernel_off);
 
     vc7_dlist_wr(VC4Base, idx++, lbm);
-    vc7_dlist_wr(VC4Base, idx++, SCALER6_PPF_AGC | ((VC4Base->vc4_ScaleX & 0xFFFFFUL) << 8));
-    vc7_dlist_wr(VC4Base, idx++, SCALER6_PPF_AGC | ((VC4Base->vc4_ScaleY & 0xFFFFFUL) << 8));
+    vc7_dlist_wr(VC4Base, idx++, ppf | ((VC4Base->vc4_ScaleX & 0xFFFFFUL) << 8));
+    vc7_dlist_wr(VC4Base, idx++, ppf | ((VC4Base->vc4_ScaleY & 0xFFFFFUL) << 8));
     vc7_dlist_wr(VC4Base, idx++, 0UL);
     vc7_dlist_wr(VC4Base, idx++, kernel_off);
     vc7_dlist_wr(VC4Base, idx++, kernel_off);
@@ -235,8 +241,22 @@ static ULONG vc7_scaler_words(struct VC4Base *VC4Base, ULONG idx, ULONG lbm)
     return idx;
 }
 
+/* The filter in use for the scaled part of a list whose first kernel word is idx. The two scales stand 3 and 2 words before it, see vc7_scaler_words() */
+static void vc7_put_kernel(struct VC4Base *VC4Base, ULONG idx)
+{
+    ULONG kernel = VC4Base->vc4_VC7Kernel;
+
+    for (ULONG i = idx - 3UL; i < idx - 1UL; i++) {
+        ULONG ppf = vc7_rd32(VC4Base->vc4_VC7DlistBase + i * 4UL) & ~SCALER6_PPF_NOINTERP;
+        vc7_dlist_wr(VC4Base, i, ppf | vc7_nointerp(kernel));
+    }
+    for (ULONG i = idx; i < idx + 4UL; i++)
+        vc7_dlist_wr(VC4Base, i, kernel);
+}
+
 static void vc7_rebuild_rtg_dlist(struct VC4Base *VC4Base)
 {
+    struct ExecBase *SysBase = VC4Base->vc4_SysBase;
     if (!VC4Base->vc4_VC7DlistBase || !VC4Base->vc4_VC7FbAddr || !VC4Base->vc4_VC7Width || !VC4Base->vc4_VC7Height)
         return;
 
@@ -345,8 +365,11 @@ static void vc7_rebuild_rtg_dlist(struct VC4Base *VC4Base)
     if (is_clut)
         vc7_dlist_wr(VC4Base, idx++, SCALER6_PALETTE_8BIT(VC7_DLIST_CLUT_OFFSET));
 
-    if (!unity)
+    ULONG kernel_idx[2] = { 0UL, 0UL };
+    if (!unity) {
         idx = vc7_scaler_words(VC4Base, idx, 0UL);
+        kernel_idx[0] = idx - 4UL;
+    }
 
     vc7_dlist_wr(VC4Base, p0_start, ctl0 | SCALER6_CTL0_NEXT(idx - p0_start));
 
@@ -364,8 +387,10 @@ static void vc7_rebuild_rtg_dlist(struct VC4Base *VC4Base)
         vc7_dlist_wr(VC4Base, idx++, (ULONG)VC4Base->vc4_VC7SplitPitch);
         if (is_clut)
             vc7_dlist_wr(VC4Base, idx++, SCALER6_PALETTE_8BIT(VC7_DLIST_CLUT_OFFSET));
-        if (!unity)
+        if (!unity) {
             idx = vc7_scaler_words(VC4Base, idx, VC7_LBM_WORDS(w < dst_w ? w : dst_w));
+            kernel_idx[1] = idx - 4UL;
+        }
         vc7_dlist_wr(VC4Base, ps_start, ctl0 | SCALER6_CTL0_NEXT(idx - ps_start));
     }
 
@@ -392,6 +417,15 @@ static void vc7_rebuild_rtg_dlist(struct VC4Base *VC4Base)
     }
 
     vc7_dlist_wr(VC4Base, idx, SCALER6_CTL0_END);
+
+    /* VC7_SetKernel() may have run in another task since the scaler words were written: once more, together with the places */
+    Forbid();
+    for (int p = 0; p < 2; p++) {
+        VC4Base->vc4_VC7KernelIdx[p] = kernel_idx[p];
+        if (kernel_idx[p] != 0)
+            vc7_put_kernel(VC4Base, kernel_idx[p]);
+    }
+    Permit();
 
     if (head != VC4Base->vc4_VC7Head) {
         VC4Base->vc4_VC7PrevHead = VC4Base->vc4_VC7Head;
@@ -457,9 +491,6 @@ void VC7_InitHVS(struct VC4Base *VC4Base)
 
 void VC7_UpdateScalingKernels(struct VC4Base *VC4Base)
 {
-    volatile uint32_t *dlist = (volatile uint32_t *)VC4Base->vc4_VC7DlistBase;
-    ULONG unity_start  = BUDDY_OFFSET(VC4Base->vc4_UnityKernel);
-
     /* Official Linux vc4_hvs.c Mitchell-Netravali (B=1/3, C=1/3) 4-tap cubic PPF kernel */
     const ULONG w0 = VC7_PPF_WORD(  0,  -2,  -6);
     const ULONG w1 = VC7_PPF_WORD( -8, -10,  -8);
@@ -480,7 +511,58 @@ void VC7_UpdateScalingKernels(struct VC4Base *VC4Base)
     vc7_dlist_wr(VC4Base, k++, w1);
     vc7_dlist_wr(VC4Base, k++, w0);
 
-    compute_nearest_neighbour_kernel(dlist, unity_start);
+    /*
+     * Linux vc4_hvs.c nearest_neighbour_kernel: 8 x 0, 4 x 1, 4 x 255. compute_nearest_neighbour_kernel() has 8 x 255,
+     * which gives two neighbouring pixels the same weight, so a line appears a second time at half brightness.
+     */
+    const ULONG n2 = VC7_PPF_WORD(  0,   0,   1);
+    const ULONG n3 = VC7_PPF_WORD(  1,   1,   1);
+    const ULONG n4 = VC7_PPF_WORD(255, 255, 255);
+    const ULONG n5 = VC7_PPF_WORD(255, 255,   0);
+    k = VC7_DLIST_NEAREST_OFFSET;
+    vc7_dlist_wr(VC4Base, k++, 0UL);
+    vc7_dlist_wr(VC4Base, k++, 0UL);
+    vc7_dlist_wr(VC4Base, k++, n2);
+    vc7_dlist_wr(VC4Base, k++, n3);
+    vc7_dlist_wr(VC4Base, k++, n4);
+    vc7_dlist_wr(VC4Base, k++, n5);
+    vc7_dlist_wr(VC4Base, k++, n4);
+    vc7_dlist_wr(VC4Base, k++, n3);
+    vc7_dlist_wr(VC4Base, k++, n2);
+    vc7_dlist_wr(VC4Base, k++, 0UL);
+    vc7_dlist_wr(VC4Base, k++, 0UL);
+
+    VC4Base->vc4_VC7Kernel = VC4Base->vc4_UseKernel ? VC7_DLIST_KERNEL_OFFSET : VC7_DLIST_NEAREST_OFFSET;
+}
+
+/* VCMD_SET_KERNEL: smooth with the Mitchell-Netravali parameters b and c (FLOAT), or nearest neighbour */
+void VC7_SetKernel(struct VC4Base *VC4Base, BOOL smooth, ULONG b, ULONG c)
+{
+    struct ExecBase *SysBase = VC4Base->vc4_SysBase;
+    volatile uint32_t *dlist = (volatile uint32_t *)VC4Base->vc4_VC7DlistBase;
+    ULONG old_kernel = VC4Base->vc4_VC7Kernel;
+    ULONG new_kernel = VC7_DLIST_NEAREST_OFFSET;    /* written once at the start, never changes */
+
+    if (smooth) {
+        new_kernel = (old_kernel == VC7_DLIST_KERNEL_OFFSET) ? VC7_DLIST_KERNEL2_OFFSET : VC7_DLIST_KERNEL_OFFSET;
+        compute_scaling_kernel(dlist, new_kernel, b, c);
+    }
+
+    /*
+     * rtg.library may be building a list in another task, then the places can belong to a list of another form: only
+     * where all four kernels stand. That build puts the new kernel in itself at its end.
+     */
+    Forbid();
+    VC4Base->vc4_UseKernel = smooth ? 1 : 0;
+    VC4Base->vc4_VC7Kernel = new_kernel;
+    for (int p = 0; p < 2; p++) {
+        ULONG idx = VC4Base->vc4_VC7KernelIdx[p], n = 0;
+        while (idx != 0 && n < 4UL && vc7_rd32(VC4Base->vc4_VC7DlistBase + (idx + n) * 4UL) == old_kernel)
+            n++;
+        if (n == 4UL)
+            vc7_put_kernel(VC4Base, idx);
+    }
+    Permit();
 }
 
 void VC7_SetDAC(struct BoardInfo *bi asm("a0"), RGBFTYPE format asm("d7"))

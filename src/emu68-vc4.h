@@ -168,7 +168,11 @@ struct VC4Base {
     WORD                    vc4_SplitSpriteLine;    /* line which belongs to vc4_MouseY */
     ULONG                   vc4_SplitShown;         /* line and lower pitch the active display list was built for */
     ULONG                   vc4_SplitPitch;
+    ULONG                   vc4_SplitBehind;        /* resolution of the screen behind when it has a scale of its own, else 0 */
     ULONG                   vc4_SplitStride;        /* words from the upper plane to the lower one in the active list, 0 = one plane */
+
+    ULONG                   vc4_VC7Kernel;          /* filter kernel in use, offset in the list memory */
+    ULONG                   vc4_VC7KernelIdx[2];    /* its first word in the list on the display, whole or above / below the split line. 0 = not scaled */
 };
 
 void bug(const char * restrict format, ...);

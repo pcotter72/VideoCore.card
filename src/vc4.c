@@ -512,12 +512,31 @@ static int VC4_LowerPlane(volatile uint32_t *displist, int pos, int cnt, ULONG o
         wr32le(&displist[cnt + 3], POS2_H(split->low_src) | (LE32(displist[pos + 3]) & 0xffff) | (SCALER_POS2_ALPHA_MODE_FIXED << SCALER_POS2_ALPHA_MODE_SHIFT));
         wr32le(&displist[cnt + 5], 0xc0000000 | (ULONG)b->MemoryBase);
         wr32le(&displist[cnt + 7], pitch);
-        wr32le(&displist[cnt + words - 8], SPLIT_LBM_WORDS(b->ModeInfo->Width));
+        wr32le(&displist[cnt + words - 8], split->low_lbm);
     }
 
     VC4Base->vc4_SplitStride = words;
 
     return cnt + words;
+}
+
+/*
+    The screen behind has its own mode: gives the scaled plane at pos the place, the size and the scale the screen has when it
+    is alone. The plane below the line has been copied from it before.
+*/
+static void VC4_BehindPlane(volatile uint32_t *displist, int pos, int words, struct Behind *h, struct VC4Base *VC4Base)
+{
+    ULONG kernel_start = BUDDY_OFFSET(h->scale_x == 0x10000 && h->scale_y == 0x10000 ? VC4Base->vc4_UnityKernel : VC4Base->vc4_ScalingKernel);
+
+    wr32le(&displist[pos + 1], POS0_X(h->x) | POS0_Y(h->y) | POS0_ALPHA(0xff));
+    wr32le(&displist[pos + 2], POS1_H(h->dst_h) | POS1_W(h->dst_w));
+    wr32le(&displist[pos + 3], POS2_H(h->src_h) | POS2_W(h->width) | (SCALER_POS2_ALPHA_MODE_FIXED << SCALER_POS2_ALPHA_MODE_SHIFT));
+
+    /* the 7 last words: two scales, scratch, four kernels */
+    wr32le(&displist[pos + words - 7], (h->scale_x << 8) | VC4Base->vc4_Scaler | VC4Base->vc4_Phase);
+    wr32le(&displist[pos + words - 6], (h->scale_y << 8) | VC4Base->vc4_Scaler | VC4Base->vc4_Phase);
+    for (int i = 4; i > 0; i--)
+        wr32le(&displist[pos + words - i], kernel_start);
 }
 
 void SetPanning(REGARG(struct BoardInfo *b, "a0"), REGARG(UBYTE *addr, "a1"), 
@@ -551,6 +570,9 @@ void SetPanning(REGARG(struct BoardInfo *b, "a0"), REGARG(UBYTE *addr, "a1"),
     ULONG sprite_lbm = 16 * b->ModeInfo->Width / 2;
     ULONG top_addr, top_pitch = bytes_per_row, top_src, top_dst;
     struct Split split;
+    struct Behind behind;
+    ULONG behind_id = line ? split_behind(b, VC4Base, addr, &behind) : 0;
+    BOOL front_unity = FALSE;
 
     if (0) {
         bug("[VC4] SetPanning %lx %ld %ld %ld %lx\n", addr, width, x_offset, y_offset, format);
@@ -559,7 +581,7 @@ void SetPanning(REGARG(struct BoardInfo *b, "a0"), REGARG(UBYTE *addr, "a1"),
     if (VC4Base->vc4_LastPanning.lp_Addr != NULL && 
         width == VC4Base->vc4_LastPanning.lp_Width &&
         format == VC4Base->vc4_LastPanning.lp_Format &&
-        line == VC4Base->vc4_SplitShown && (line == 0 || low_pitch == VC4Base->vc4_SplitPitch))
+        line == VC4Base->vc4_SplitShown && (line == 0 || (low_pitch == VC4Base->vc4_SplitPitch && behind_id == VC4Base->vc4_SplitBehind)))
     {
         if (addr == VC4Base->vc4_LastPanning.lp_Addr && x_offset == VC4Base->vc4_LastPanning.lp_X && y_offset == VC4Base->vc4_LastPanning.lp_Y) {
             if (0) {
@@ -579,6 +601,7 @@ void SetPanning(REGARG(struct BoardInfo *b, "a0"), REGARG(UBYTE *addr, "a1"),
     VC4Base->vc4_LastPanning.lp_Format = format;
     VC4Base->vc4_SplitShown = line;
     VC4Base->vc4_SplitPitch = low_pitch;
+    VC4Base->vc4_SplitBehind = behind_id;
     VC4Base->vc4_SplitFull = FALSE;
 
     if (format != RGBFB_CLUT &&
@@ -611,7 +634,8 @@ void SetPanning(REGARG(struct BoardInfo *b, "a0"), REGARG(UBYTE *addr, "a1"),
             scale = scale_x;
         }
 
-        if (VC4Base->vc4_IntegerScaler)
+        /* A mode larger than the display (scale above 1.0) has no whole factor: 0x10000 / scale is 0 there */
+        if (VC4Base->vc4_IntegerScaler && scale <= 0x10000)
         {
             scale = 0x10000 / (ULONG)(0x10000 / scale);
         }
@@ -637,13 +661,23 @@ void SetPanning(REGARG(struct BoardInfo *b, "a0"), REGARG(UBYTE *addr, "a1"),
                 calc_width, calc_height, offset_x, offset_y);
     }
 
+    if (behind_id && unity)
+    {
+        /* Both planes come from one list form: the front screen gets a scaled plane 1:1, with the kernel that changes nothing */
+        unity = 0;
+        front_unity = TRUE;
+        scale = 0x10000;
+        calc_width = b->ModeInfo->Width;
+        calc_height = b->ModeInfo->Height;
+    }
+
     top_addr = (ULONG)addr + y_offset * bytes_per_row + x_offset * bytes_per_pix;
     top_src = b->ModeInfo->Height;
     top_dst = unity ? top_src : calc_height;
 
     if (line)
     {
-        if (!unity && !split_fits(b))
+        if (!unity && !behind_id && !split_fits(b))      /* split_behind() has looked at the line buffer */
         {
             /* Not enough line buffer memory for a split: show the front screen in full */
             top_addr = (ULONG)b->MemoryBase;
@@ -655,11 +689,15 @@ void SetPanning(REGARG(struct BoardInfo *b, "a0"), REGARG(UBYTE *addr, "a1"),
         {
             top_src = split.up_src;
             top_dst = split.up_dst;
-            if (!unity)
-                sprite_lbm = 2 * SPLIT_LBM_WORDS(b->ModeInfo->Width);
+            if (behind_id)
+                split_cover(&behind, offset_y + split.up_dst, offset_x);
         }
         else
             line = 0;   /* nothing of the front screen is left on the display */
+
+        split.low_lbm = SPLIT_LBM_WORDS(behind_id ? behind.width : b->ModeInfo->Width);
+        if (behind_id || (line && !unity))
+            sprite_lbm = split.low_lbm + SPLIT_LBM_WORDS(b->ModeInfo->Width);
     }
 
     volatile uint32_t *displist = (uint32_t *)0xf2402000;
@@ -699,6 +737,7 @@ void SetPanning(REGARG(struct BoardInfo *b, "a0"), REGARG(UBYTE *addr, "a1"),
                 | CONTROL_UNITY
                 | mode_table[format]);
 
+            VC4Base->vc4_Kernel = NULL;
             VC4Base->vc4_PlaneScalerX = NULL;
             VC4Base->vc4_PlaneScalerY = NULL;
 
@@ -813,7 +852,7 @@ void SetPanning(REGARG(struct BoardInfo *b, "a0"), REGARG(UBYTE *addr, "a1"),
                 wr32le(&displist[cnt++], (scale << 8) | VC4Base->vc4_Scaler | VC4Base->vc4_Phase);
             wr32le(&displist[cnt++], 0); // Scratch written by HVS
 
-            ULONG kernel_start = BUDDY_OFFSET(VC4Base->vc4_ScalingKernel);
+            ULONG kernel_start = BUDDY_OFFSET(front_unity ? VC4Base->vc4_UnityKernel : VC4Base->vc4_ScalingKernel);
 
             // Write scaling kernel offset in dlist
             VC4Base->vc4_Kernel = &displist[cnt];
@@ -829,9 +868,12 @@ void SetPanning(REGARG(struct BoardInfo *b, "a0"), REGARG(UBYTE *addr, "a1"),
                 mode_table[format]
             );
 
+            int words = cnt - pos;
             VC4Base->vc4_SplitStride = 0;
             if (line)
                 cnt = VC4_LowerPlane(displist, pos, cnt, offset_y, &split, b, low_pitch, unity, VC4Base);
+            if (behind_id)
+                VC4_BehindPlane(displist, pos, words, &behind, VC4Base);
 
             int mouse_pos = cnt;
             cnt = mouse_pos + 1;
@@ -1306,7 +1348,8 @@ void VC4_ConstructUnicamDL(struct VC4Base *VC4Base)
             scale = scale_x;
         }
 
-        if (config & UNICAMF_INTEGER)
+        /* A picture larger than the display has no whole factor */
+        if ((config & UNICAMF_INTEGER) && scale <= 0x10000)
         {
             scale = 0x10000 / (ULONG)(0x10000 / scale);
         }

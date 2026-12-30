@@ -1,8 +1,13 @@
 cmake_minimum_required(VERSION 3.14.0)
-project(VideoCore VERSION 2.97)
+project(VideoCore VERSION 3.02)
 
 include(cmake/verstring.cmake)
 get_verstring(VERSTRING)
+string(APPEND VERSTRING ",v3.02")
+# A fixed version text, to build a released file again byte for byte (see README.md)
+if(CARD_VERSTRING)
+    set(VERSTRING "${CARD_VERSTRING}")
+endif()
 
 if(NOT TARGET devicetree)
     add_subdirectory(devicetree.resource EXCLUDE_FROM_ALL)
